@@ -330,6 +330,38 @@ def merge(base_rules, extra_groups, excludes, overrides_remove, overrides_add,
     return merged, report
 
 
+def validate_cealer_rules(rules: list[list]) -> list[int]:
+    """Replicate Sheas-Cealer-Droid's CealHostRuleValidator.IsValid."""
+    bad = []
+    for i, r in enumerate(rules):
+        ok = (
+            isinstance(r, list)
+            and len(r) == 3
+            and isinstance(r[0], list)
+            and len(r[0]) > 0
+            and (isinstance(r[1], str) or r[1] is None)
+            and isinstance(r[2], str)
+        )
+        if ok:
+            for x in r[0]:
+                if not isinstance(x, str) or not x.strip().strip("#$^"):
+                    ok = False
+                    break
+        if not ok:
+            bad.append(i)
+    return bad
+
+
+def format_rules(rules: list[list]) -> str:
+    """Same one-rule-per-line layout as upstream Cealing-Host.json (~9.5 KB)."""
+    lines = ["["]
+    for i, r in enumerate(rules):
+        s = json.dumps(r, ensure_ascii=False, separators=(",", ":"))
+        lines.append("    " + s + ("," if i < len(rules) - 1 else ""))
+    lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sources", default=str(REPO_ROOT / "sources.json"))
@@ -388,12 +420,26 @@ def main() -> int:
     report["sources"] = source_meta
     report["primary"] = primary_name
 
-    out_text = json.dumps(merged, ensure_ascii=False, indent=4) + "\n"
+    out_text = format_rules(merged)
     out_path = Path(args.out)
     report_path = Path(args.report)
     changed = True
+    existing_count = 0
     if out_path.exists():
-        changed = out_path.read_text(encoding="utf-8") != out_text
+        old_text = out_path.read_text(encoding="utf-8")
+        changed = old_text != out_text
+        try:
+            existing_count = len(json.loads(old_text))
+        except Exception:  # noqa: BLE001
+            existing_count = 0
+
+    bad = validate_cealer_rules(merged)
+    if bad:
+        log(f"ERROR: {len(bad)} rule(s) would fail Cealer's validator, first: {bad[:5]}")
+        return 2
+    if existing_count and len(merged) < existing_count // 2:
+        log(f"ERROR: refusing to shrink rules from {existing_count} to {len(merged)}")
+        return 3
 
     if args.check:
         log(f"check: {'CHANGED' if changed else 'unchanged'}")
