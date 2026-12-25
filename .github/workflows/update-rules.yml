@@ -1,0 +1,101 @@
+name: Update Cealing-Host rules
+
+on:
+  schedule:
+    # 每天 UTC 20:30（北京时间 04:30）跑一次
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: "探测每条规则的目标 IP 是否可握手"
+        type: boolean
+        default: false
+      drop_failed:
+        description: "剔除探测失败的规则（自动开启 probe）"
+        type: boolean
+        default: false
+      dry_run:
+        description: "只生成不提交"
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      probe:
+        type: boolean
+        default: false
+      drop_failed:
+        type: boolean
+        default: false
+      dry_run:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-cealing-host
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Merge rules from sources
+        env:
+          PROBE: ${{ inputs.probe }}
+          DROP_FAILED: ${{ inputs.drop_failed }}
+        run: |
+          set -euo pipefail
+          args=(
+            --sources sources.json
+            --out Cealing-Host.json
+            --report update-report.json
+            --exclude excluded_domains.txt
+            --overrides overrides.json
+            --workers 16
+          )
+          if [ "${PROBE}" = "true" ] || [ "${DROP_FAILED}" = "true" ]; then
+            args+=(--probe)
+          fi
+          if [ "${DROP_FAILED}" = "true" ]; then
+            args+=(--drop-failed)
+          fi
+          python3 scripts/update_rules.py "${args[@]}"
+
+      - name: Write job summary
+        if: always()
+        run: python3 scripts/summarize.py update-report.json
+
+      - name: Show diff
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          set -euo pipefail
+          git diff --stat
+          git diff -- Cealing-Host.json | head -100 || true
+
+      - name: Commit and push
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cealing-Host.json
+          if git diff --cached --quiet; then
+            echo "no rule changes"
+            exit 0
+          fi
+          git commit -m "chore: update Cealing-Host rules ($(date -u +%Y-%m-%d))"
+          git pull --rebase origin main || true
+          git push
