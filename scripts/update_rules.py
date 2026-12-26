@@ -58,13 +58,17 @@ def fetch_first(urls: list[str]) -> tuple[bytes, str]:
 
 
 def norm_domain(pattern: str) -> str:
-    d = pattern.strip().lower().lstrip("*#^$").rstrip(".")
-    return d.split("^", 1)[0]
+    d = pattern.strip().lower().lstrip("*#^$.").rstrip(".")
+    d = d.split("^", 1)[0]
+    return d.replace("*", "")
 
 
 def simple_domain(pattern: str) -> str | None:
     """Return a Cealing-compatible pattern or None if the pattern is exotic."""
     p = pattern.strip()
+    prefix = ""
+    if p[:1] in ("#", "$"):
+        prefix, p = p[0], p[1:]
     if not p or any(c in p for c in "^#$~()[] \\"):
         return None
     if p.startswith("*."):
@@ -73,9 +77,9 @@ def simple_domain(pattern: str) -> str | None:
         p = "*" + p
     if not DOMAIN_RE.match(p):
         return None
-    if p.count("*") > 1 or ("*" in p and not p.startswith("*")):
+    if p.count("*") > 1:
         return None
-    return p
+    return prefix + p
 
 
 def valid_target(ip: str) -> bool:
@@ -109,7 +113,15 @@ def load_overrides(path: Path) -> tuple[set[str], list[list]]:
     if not path.exists():
         return set(), []
     cfg = json.loads(path.read_text(encoding="utf-8"))
-    remove = {str(p).strip().lower() for p in cfg.get("remove", []) if str(p).strip()}
+    remove = set()
+    for p in cfg.get("remove", []):
+        s = str(p).strip().lower()
+        if not s:
+            continue
+        remove.add(s)
+        remove.add(norm_domain(s))
+        if s.startswith("*."):
+            remove.add(s[1:])
     add = []
     for r in cfg.get("add", []):
         if isinstance(r, list) and len(r) == 3 and isinstance(r[0], list):
@@ -228,13 +240,24 @@ def merge(base_rules, extra_groups, excludes, overrides_remove, overrides_add,
             return True
         return any(nd == w or nd.endswith("." + w) for w in seen_wild)
 
+    def is_removed(ds: str) -> bool:
+        low = ds.lower()
+        nd = norm_domain(ds)
+        if low in overrides_remove or nd in overrides_remove:
+            return True
+        for r in overrides_remove:
+            rn = norm_domain(r)
+            if rn and nd == rn:
+                return True
+        return False
+
     def add_base(rule):
         domains = []
         for d in rule[0]:
             ds = str(d).strip()
             if not ds:
                 continue
-            if ds.lower() in overrides_remove or norm_domain(ds) in overrides_remove:
+            if is_removed(ds):
                 skipped["overridden"].append(["overrides", rule])
                 continue
             key = ds.lower()
@@ -253,7 +276,7 @@ def merge(base_rules, extra_groups, excludes, overrides_remove, overrides_add,
         merged.append([domains, rule[1], rule[2]])
         added_by_source["cealing-host"] = added_by_source.get("cealing-host", 0) + 1
 
-    def add_extra(rule, source):
+    def add_extra(rule, source, honor_remove=True):
         domains = []
         for d in rule[0]:
             sd = simple_domain(str(d))
@@ -262,6 +285,9 @@ def merge(base_rules, extra_groups, excludes, overrides_remove, overrides_add,
                 skipped["unsupported"].append([source, rule])
                 return
             nd = norm_domain(sd)
+            if honor_remove and is_removed(sd):
+                skipped["overridden"].append([source, rule])
+                return
             if nd in excludes:
                 skipped["excluded"].append([source, rule])
                 return
@@ -283,13 +309,13 @@ def merge(base_rules, extra_groups, excludes, overrides_remove, overrides_add,
         merged.append([domains, rule[1], rule[2]])
         added_by_source[source] = added_by_source.get(source, 0) + 1
 
+    for r in overrides_add:
+        add_extra(r, "overrides", honor_remove=False)
     for r in base_rules:
         add_base(r)
     for source, rules in extra_groups:
         for r in rules:
             add_extra(r, source)
-    for r in overrides_add:
-        add_extra(r, "overrides")
 
     probe_results = {}
     if probe:
